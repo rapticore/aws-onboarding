@@ -112,10 +112,18 @@ Resources:
                 Resource:
                   - "arn:aws:s3:::vcs-content-*"
                   - "arn:aws:s3:::vcs-content-*/*"
-                  - "arn:aws:s3:::ore.c7n.remediation.policies"
-                  - "arn:aws:s3:::ore.c7n.remediation.policies/*"
                   - "arn:aws:s3:::vcs-centralized-data"
                   - "arn:aws:s3:::vcs-centralized-data/*"
+              # Legacy remediation policy templates: read only (2026-12-07). Whoever can write this bucket decides what a
+              # legacy one-click fix runs in a customer account; nothing in the platform writes it (glass-comb
+              # docs/one-click/remediation-policy-bucket-write-removal-2026-12-07.md).
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - "arn:aws:s3:::ore.c7n.remediation.policies"
+                  - "arn:aws:s3:::ore.c7n.remediation.policies/*"
         - PolicyName: EksNodeBedrockPolicy
           PolicyDocument:
             Version: "2012-10-17"
@@ -393,8 +401,6 @@ Resources:
                   - "arn:aws:s3:::vcs-content-*/*"
                   - "arn:aws:s3:::vcs-centralized-data"
                   - "arn:aws:s3:::vcs-centralized-data/*"
-                  - "arn:aws:s3:::ore.c7n.remediation.policies"
-                  - "arn:aws:s3:::ore.c7n.remediation.policies/*"
                   - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups"
                   - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups/*"
                   # App storage buckets — real AWS S3 (was LocalStack). Wildcards
@@ -407,6 +413,16 @@ Resources:
                   - "arn:aws:s3:::history-storage-*/*"
                   - "arn:aws:s3:::git-storage-*"
                   - "arn:aws:s3:::git-storage-*/*"
+              # Legacy remediation policy templates: read only (2026-12-07). Whoever can write this bucket decides what a
+              # legacy one-click fix runs in a customer account; nothing in the platform writes it (glass-comb
+              # docs/one-click/remediation-policy-bucket-write-removal-2026-12-07.md).
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - "arn:aws:s3:::ore.c7n.remediation.policies"
+                  - "arn:aws:s3:::ore.c7n.remediation.policies/*"
               # Bedrock Access
               - Effect: Allow
                 Action:
@@ -416,6 +432,8 @@ Resources:
                   - "arn:aws:bedrock:*:*:inference-profile/*nova-lite*"
                   - "arn:aws:bedrock:*:*:foundation-model/*haiku*"
                   - "arn:aws:bedrock:*:*:inference-profile/*haiku*"
+                  - "arn:aws:bedrock:*:*:foundation-model/*claude-sonnet-5-5*"
+                  - "arn:aws:bedrock:*:*:inference-profile/*claude-sonnet-5-5*"
               # SES Access
               - Effect: Allow
                 Action:
