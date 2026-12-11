@@ -41,6 +41,30 @@ Parameters:
       - "false"
     Description: Enable private API endpoint access
 
+  ApplicationPodsKeepBackOfficeAccess:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >-
+      Keep the database backup bucket and the vcs-centralized-data bucket on the shared application pods role.
+      Set "false" only after every tenant on this cluster runs its backup jobs and vcs-remediation on their own
+      service accounts (chart componentServiceAccounts) with pod identity associations to DbBackupPodsRole and
+      VcsWorkerPodsRole.
+
+  DbBackupClusterPrefix:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[a-z0-9-]*$"
+    Description: >-
+      The chart's cluster value (dev, prod). Limits DbBackupPodsRole to backups/<value>/ in the shared backup bucket,
+      so one cluster's backup jobs cannot delete another cluster's backups. Empty allows every path under backups/.
+
+Conditions:
+  KeepBackOfficeAccessOnApplicationPods: !Equals [!Ref ApplicationPodsKeepBackOfficeAccess, "true"]
+  HasDbBackupClusterPrefix: !Not [!Equals [!Ref DbBackupClusterPrefix, ""]]
+
 Resources:
   #####
   # IAM Roles
@@ -399,10 +423,6 @@ Resources:
                 Resource:
                   - "arn:aws:s3:::vcs-content-*"
                   - "arn:aws:s3:::vcs-content-*/*"
-                  - "arn:aws:s3:::vcs-centralized-data"
-                  - "arn:aws:s3:::vcs-centralized-data/*"
-                  - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups"
-                  - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups/*"
                   # App storage buckets — real AWS S3 (was LocalStack). Wildcards
                   # cover every tenant's file/image/history/git-storage-<tenant>-<acct>.
                   - "arn:aws:s3:::file-storage-*"
@@ -458,6 +478,140 @@ Resources:
                 Action:
                   - cognito-identity:GetOpenIdTokenForDeveloperIdentity
                 Resource: !Sub "arn:aws:cognito-identity:${AWS::Region}:${AWS::AccountId}:identitypool/*"
+              # Back-office buckets: database backups (db-backup and surrealdb-backup jobs) and vcs-centralized-data
+              # (vcs-remediation rule mappings). Kept here only until every tenant on the cluster runs those workloads
+              # on their own service accounts; the web, API and auth pods behind the shared ingress never use them.
+              - !If
+                - KeepBackOfficeAccessOnApplicationPods
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:GetObjectVersion
+                    - s3:PutObject
+                    - s3:DeleteObject
+                    - s3:ListBucket
+                    - s3:ListBucketVersions
+                  Resource:
+                    - "arn:aws:s3:::vcs-centralized-data"
+                    - "arn:aws:s3:::vcs-centralized-data/*"
+                    - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups"
+                    - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups/*"
+                - !Ref AWS::NoValue
+
+  #####
+  # Database backup pods IAM role (EKS Pod Identity)
+  # Used only by the tenant chart's db-backup and surrealdb-backup CronJobs through their own service account
+  # (<release>-rapticore-tenant-db-backup). Upload, list and age out backups; no read, so a stolen session
+  # cannot download a database dump.
+  #####
+  DbBackupPodsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ClusterName}-db-backup-pods-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - "sts:AssumeRole"
+              - "sts:TagSession"
+      Policies:
+        - PolicyName: DbBackupPodsPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # aws s3api list-objects-v2 --prefix backups/<cluster>/<tenant>/ (retention clean-up)
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups"
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !If
+                        - HasDbBackupClusterPrefix
+                        - !Sub "backups/${DbBackupClusterPrefix}/*"
+                        - "backups/*"
+              # aws s3 cp (single and multipart upload) and aws s3api delete-objects (retention clean-up)
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                  - s3:DeleteObject
+                Resource:
+                  - !If
+                    - HasDbBackupClusterPrefix
+                    - !Sub "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups/backups/${DbBackupClusterPrefix}/*"
+                    - "arn:aws:s3:::rapticore-standard-tenants-postgres-db-backups/backups/*"
+
+  #####
+  # VCS worker pods IAM role (EKS Pod Identity)
+  # Used only by vcs-remediation through its own service account (<release>-rapticore-tenant-vcs-worker): its
+  # queues, the tenant vcs-content buckets, the rule mappings in vcs-centralized-data, and Bedrock for fix
+  # suggestions. No cross-account access, email or app storage buckets.
+  #####
+  VcsWorkerPodsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ClusterName}-vcs-worker-pods-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pods.eks.amazonaws.com
+            Action:
+              - "sts:AssumeRole"
+              - "sts:TagSession"
+      Policies:
+        - PolicyName: VcsWorkerPodsPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # VCS_POST_SCAN_QUEUE and VULNERABILITY_QUEUE (consume and publish)
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  - !Sub "arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:rapticore-*"
+                  - !Sub "arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:vcs-trigger-*"
+              # S3_BUCKET_VCS_CONTENT: scan results and generated fixes
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - "arn:aws:s3:::vcs-content-*"
+                  - "arn:aws:s3:::vcs-content-*/*"
+              # S3_BUCKET_RULE_MAPPINGS (vcs-centralized-data), MAPPING_S3_PREFIX rule-mappings/. ListBucket keeps a
+              # missing key a 404 (NoSuchKey) instead of a 403.
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: "arn:aws:s3:::vcs-centralized-data"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: "arn:aws:s3:::vcs-centralized-data/rule-mappings/*"
+              # Fix suggestions (NOVA_LITE_MODEL_ID, CLAUDE_HAIKU_*_MODEL_ID)
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource:
+                  - "arn:aws:bedrock:*:*:foundation-model/*nova-lite*"
+                  - "arn:aws:bedrock:*:*:inference-profile/*nova-lite*"
+                  - "arn:aws:bedrock:*:*:foundation-model/*haiku*"
+                  - "arn:aws:bedrock:*:*:inference-profile/*haiku*"
 
   #####
   # AWS Load Balancer Controller IAM Role (IRSA)
@@ -1047,6 +1201,18 @@ Outputs:
     Value: !GetAtt ApplicationPodsRole.Arn
     Export:
       Name: !Sub "${ClusterName}-ApplicationPodsRoleArn"
+
+  DbBackupPodsRoleArn:
+    Description: ARN of the IAM role for the tenant database backup jobs (service account <release>-rapticore-tenant-db-backup)
+    Value: !GetAtt DbBackupPodsRole.Arn
+    Export:
+      Name: !Sub "${ClusterName}-DbBackupPodsRoleArn"
+
+  VcsWorkerPodsRoleArn:
+    Description: ARN of the IAM role for vcs-remediation (service account <release>-rapticore-tenant-vcs-worker)
+    Value: !GetAtt VcsWorkerPodsRole.Arn
+    Export:
+      Name: !Sub "${ClusterName}-VcsWorkerPodsRoleArn"
 
   FluentBitRoleArn:
     Description: ARN of the IAM role for Fluent Bit (CloudWatch Logs)
